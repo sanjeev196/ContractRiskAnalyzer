@@ -26,6 +26,7 @@ from chat_session_store import (
     add_message,
     cleanup_expired_sessions,
     create_session,
+    delete_session,
     get_messages,
     get_session,
     init_db,
@@ -33,7 +34,7 @@ from chat_session_store import (
     list_sessions,
     touch_session,
 )
-from retrieval_pipeline import analyze_contract
+from retrieval_pipeline import analyze_contract, analyze_contract_text
 from retrieval_pipeline.agreement_profiles import (
     get_agreement_type_user_type_map,
     validate_agreement_selection,
@@ -203,6 +204,23 @@ class ChatSessionDetailResponse(BaseModel):
     history: List[ChatMessage]
     created_at: float
     updated_at: float
+
+
+class AnalyzeTextRequest(BaseModel):
+    """Raw contract text payload for direct analysis without PDF upload."""
+    text: str
+    title: Optional[str] = None
+    agreement_type: str = DEFAULT_CONTEXT_AGREEMENT_TYPE
+    user_type: str = DEFAULT_CONTEXT_USER_TYPE
+
+
+class DeleteSessionResponse(BaseModel):
+    """Confirmation payload returned when deleting a chat session."""
+    deleted: bool
+    session_id: str
+
+
+MAX_RAW_TEXT_CHARS = 200_000
 
 
 # Health check endpoint
@@ -382,6 +400,52 @@ async def analyze_contract_endpoint(
     results = _build_clause_results(analyses)
     session_summary = build_summary(analyses)
     session_id = create_session(filename or "uploaded_contract.pdf", analyses, session_summary)
+
+    return AnalysisResponse(
+        results=results,
+        session_id=session_id,
+        agreement_type=resolved_agreement_type,
+        user_type=resolved_user_type,
+    )
+
+
+@app.post("/analyze-text", response_model=AnalysisResponse)
+async def analyze_contract_text_endpoint(payload: AnalyzeTextRequest):
+    """Analyze raw contract text for risky clauses and open a persistent chat session."""
+    raw_text = (payload.text or "").strip()
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="Contract text cannot be empty.")
+    if len(raw_text) > MAX_RAW_TEXT_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Contract text is too long (max {MAX_RAW_TEXT_CHARS} characters).",
+        )
+
+    try:
+        resolved_agreement_type, resolved_user_type = validate_agreement_selection(
+            payload.agreement_type,
+            payload.user_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        analyses = analyze_contract_text(
+            raw_text,
+            verbose=False,
+            agreement_type=resolved_agreement_type,
+            user_type=resolved_user_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.error("Text contract analysis failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Contract analysis failed: {str(exc)}")
+
+    results = _build_clause_results(analyses)
+    session_summary = build_summary(analyses)
+    session_title = (payload.title or "").strip() or "pasted_contract.txt"
+    session_id = create_session(session_title, analyses, session_summary)
 
     return AnalysisResponse(
         results=results,
@@ -615,6 +679,14 @@ async def get_chat_session_detail(session_id: str):
         created_at=float(session.get("created_at", 0.0)),
         updated_at=float(session.get("updated_at", 0.0)),
     )
+
+
+@app.delete("/chat/sessions/{session_id}", response_model=DeleteSessionResponse)
+async def delete_chat_session_endpoint(session_id: str):
+    """Delete a stored chat session and all associated messages."""
+    if not delete_session(session_id):
+        raise HTTPException(status_code=404, detail="Chat session not found or expired.")
+    return DeleteSessionResponse(deleted=True, session_id=session_id)
 
 
 if __name__ == "__main__":

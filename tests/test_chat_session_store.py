@@ -106,6 +106,15 @@ class TestChatSessionStore(unittest.TestCase):
         self.assertEqual(expired, 2)
         self.assertEqual(chat_session_store.list_sessions(), [])
 
+    def test_delete_session_removes_session_and_messages(self):
+        sid = chat_session_store.create_session("nda.pdf", self._sample_analyses(), "Summary")
+        chat_session_store.add_message(sid, "user", "Hello?")
+        self.assertTrue(chat_session_store.delete_session(sid))
+        self.assertIsNone(chat_session_store.get_session(sid))
+        self.assertEqual(chat_session_store.get_messages(sid), [])
+        self.assertFalse(chat_session_store.delete_session(sid))
+        self.assertFalse(chat_session_store.delete_session(""))
+
 
 if __name__ == "__main__":
     unittest.main()
